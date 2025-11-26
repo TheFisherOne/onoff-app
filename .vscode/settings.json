@@ -1,0 +1,8 @@
+{
+    "nrf-connect.debugging.bindings": {
+        "${workspaceFolder}/build/onoff-app": "Launch onoff-app"
+    },
+    "files.associations": {
+        "random": "c"
+    }
+}
