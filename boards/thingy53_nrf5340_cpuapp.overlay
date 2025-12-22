@@ -1,0 +1,13 @@
+/*
+ * Device-tree overlay for Thingy:53 (nRF5340 application core)
+ * Maps sw0 and led0 aliases to the Thingy's button and LED nodes.
+ */
+
+/ {
+	aliases {
+		/* Thingy:53 has button0 on GPIO1.14 */
+		sw0 = &button0;
+		/* Thingy:53 has RGB LED; use red LED as led0 */
+		led0 = &red_led;
+	};
+};

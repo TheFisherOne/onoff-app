@@ -1,8 +1,12 @@
 {
     "nrf-connect.debugging.bindings": {
-        "${workspaceFolder}/build/onoff-app": "Launch onoff-app"
+        "${workspaceFolder}/build/pager-app": "Launch pager-app"
     },
     "files.associations": {
-        "random": "c"
-    }
+        "random": "c",
+        "compare": "c",
+        "hwinfo.h": "c",
+        "nrf_grtc_timer.h": "c"
+    },
+    "nrf5-vscode.seggerEmbeddedStudioPath": ""
 }

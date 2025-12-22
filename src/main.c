@@ -14,13 +14,12 @@
  * changed as needed.
  * 
  * PLANS:
- * - monitor all raw bluetooth mesh traffic and print including at a minimum RSSI and an ID like MAC
- * - might be nice to decrypt the network layer if possible, not in handler but in a worker
- * - eventually no printing just putting into a database to be printed/used later
+ * in order to run on the Thingy:53 it can only require 1 button
+ * make button 1 turn on the group, wait the 1 second sniffer time, then turn off the group
+ *  + but ALSO add propreitary data to the end of the OFF message.
  *
  */
 
-#include <zephyr/sys/printk.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/device.h>
@@ -32,224 +31,66 @@
 #include <zephyr/bluetooth/mesh.h>
 #include <stdio.h>
 #include <zephyr/bluetooth/mesh/cfg_cli.h>
+#include <inttypes.h>
+#include <zephyr/pm/device.h>
 
-/* For sorting + summary */
-#define MAX_UNIQUE_MACS  64
+#include <zephyr/random/random.h>
 
-struct mac_summary {
-    bt_addr_le_t addr;
-    int32_t      rssi_sum;
-    uint16_t     count;
-};
+// low power includes
+#include <inttypes.h>
+#include <zephyr/drivers/hwinfo.h>
+#include <zephyr/drivers/comparator.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/poweroff.h>
+#include <zephyr/sys/util.h>
+#include <nrfx_power.h>
 
-static struct mac_summary summary_table[MAX_UNIQUE_MACS];
-static uint8_t summary_count = 0;
+#define NON_WAKEUP_RESET_REASON (RESET_PIN | RESET_SOFTWARE | RESET_POR | RESET_DEBUG)
 
-/* ======================== SNIFFER CAPTURE BUFFER ======================== */
-#define SNIFFER_TABLE_SIZE   256
+#if defined(CONFIG_GRTC_WAKEUP_ENABLE)
+#include <zephyr/drivers/timer/nrf_grtc_timer.h>
+#define DEEP_SLEEP_TIME_S 300
+#endif
+#if defined(CONFIG_GPIO_WAKEUP_ENABLE)
+static const struct gpio_dt_spec sw0 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
+#endif
+#if defined(CONFIG_LPCOMP_WAKEUP_ENABLE)
+static const struct device *comp_dev = DEVICE_DT_GET(DT_NODELABEL(comp));
+#endif
 
-struct sniff_entry {
-    uint32_t           timestamp_ms;
-    bt_addr_le_t       addr;
-    int8_t             rssi;
-    uint8_t            len;
-    uint8_t            data[32];
-};
+void sniffer_init(void);
 
-static struct sniff_entry sniff_table[SNIFFER_TABLE_SIZE];
-static uint16_t sniff_head = 0;
-static uint16_t sniff_tail = 0;
-static bool     sniffing_active = false;
-static struct k_spinlock sniff_lock;
+// static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
 
-/* One-shot delayed work to stop and dump after 1 second */
-static struct k_work_delayable capture_work;
+void sendOnOffMessage(uint8_t onoff, uint8_t len, uint8_t *data);
+// static struct switch_data sw;
 
-// ====== MESH SNIFFER TO GET REAL MAC + RSSI ======
+// static struct gpio_callback button_cb;
 
-// static bt_addr_le_t real_physical_mac;
-// static int8_t real_physical_rssi = 127;
-// static bool is_mesh_packet = false;
+static uint8_t trans_id;
+static uint16_t primary_addr;
+static uint16_t primary_net_idx;
 
-/* This callback runs for EVERY advertising packet – captures real transmitter BEFORE Mesh processing */
-static void mesh_sniffer_cb(const struct bt_le_scan_recv_info *info,
-                            struct net_buf_simple *buf)
+bool g_woke_from_button = false;
+
+void print_reset_cause(uint32_t reset_cause)
 {
-
-    /* 1. Only Mesh advertising packets (adv_type == 3 in NCS v3.1.1) */
-    if (info->adv_type != 0x03) {
-        return;
-    }
-
-    /* 2. Only PUBLIC (static) addresses – skip all random/static-random */
-    if (info->addr->type != BT_ADDR_LE_PUBLIC) {
-        return;
-    }
-
-    /* Filter: only Bluetooth Mesh packets */
-    if (buf->len < 2) {
-        return;
-    }
-
-    uint8_t *data = buf->data;
-    bool mesh_flag = ((data[0] & 0x03) == 0x03) ||  /* Legacy Mesh flag in length byte */
-                     (data[1] == 0x2A || data[1] == 0x2B);  /* Official Mesh AD types */
-
-    if (!mesh_flag) {
-        return;
-    }
-
-	k_spinlock_key_t key = k_spin_lock(&sniff_lock);
-    uint16_t idx = sniff_head;
-
-    sniff_table[idx].timestamp_ms = k_uptime_get_32();
-    bt_addr_le_copy(&sniff_table[idx].addr, info->addr);
-    sniff_table[idx].rssi = info->rssi;
-    sniff_table[idx].len = MIN(buf->len, sizeof(sniff_table[idx].data));
-    memcpy(sniff_table[idx].data, buf->data, sniff_table[idx].len);
-
-    sniff_head = (sniff_head + 1) % SNIFFER_TABLE_SIZE;
-    if (sniff_head == sniff_tail) {
-        sniff_tail = (sniff_tail + 1) % SNIFFER_TABLE_SIZE;  /* overwrite oldest */
-    }
-
-    k_spin_unlock(&sniff_lock, key);
-
-    // /* CAPTURE THE REAL TRUTH FROM THE RADIO */
-    // bt_addr_le_copy(&real_physical_mac, info->addr);
-    // real_physical_rssi = info->rssi;
-    // is_mesh_packet = true;
-
-    // /* Print the raw packet details (this is your "raw callback") */
-    // char addr_str[BT_ADDR_LE_STR_LEN];
-    // bt_addr_le_to_str(info->addr, addr_str, sizeof(addr_str));
-
-    // // const char *addr_type = ((info->addr->type == BT_ADDR_LE_PUBLIC) ? "PUBLIC " : "RANDOM ");
-
-    // printk("%c%c:%c%c RSSI %3d dBm Len %2u Data %02x %02x %02x %02x\n",
-    //        addr_str[0], addr_str[1], addr_str[3], addr_str[4], info->rssi, buf->len, 
-    //        data[0], data[1], data[2], data[3]);
-}
-
-static struct bt_le_scan_cb mesh_sniffer_callbacks = {
-    .recv = mesh_sniffer_cb,
-};
-
-/* Add these globals near the top */
-static struct k_work capture_print_work;        /* runs in normal context */
-static bool capture_ready_for_print = false;
-
-/* This runs in the SAFE system workqueue — you can printk() all you want */
-static void capture_print_worker(struct k_work *work)
-{
-    if (!capture_ready_for_print) {
-        return;
-    }
-    capture_ready_for_print = false;
-
-	static struct sniff_entry captured_buffer[SNIFFER_TABLE_SIZE];
-    uint16_t captured_count = 0;
-
-    k_spinlock_key_t key = k_spin_lock(&sniff_lock);
-    while (sniff_tail != sniff_head && captured_count < SNIFFER_TABLE_SIZE) {
-        captured_buffer[captured_count] = sniff_table[sniff_tail];
-        sniff_tail = (sniff_tail + 1) % SNIFFER_TABLE_SIZE;
-        captured_count++;
-    }
-    k_spin_unlock(&sniff_lock, key);
-
-    if (captured_count == 0) {
-        printk("=== NO MESH PACKETS SEEN ===\n\n");
-        return;
-    }
-
-    /* Now work with captured_buffer instead of a local variable */
-    struct sniff_entry *captured = captured_buffer;
-
-    /* Sort by MAC */
-    for (uint16_t i = 0; i < captured_count - 1; i++) {
-        for (uint16_t j = 0; j < captured_count - i - 1; j++) {
-            if (bt_addr_le_cmp(&captured[j].addr, &captured[j+1].addr) > 0) {
-                struct sniff_entry tmp = captured[j];
-                captured[j] = captured[j+1];
-                captured[j+1] = tmp;
-            }
-        }
-    }
-
-    printk("=== MESH TRAFFIC DURING BUTTON PRESS - %u packets ===\n", captured_count);
-
-	uint32_t startms = captured[0].timestamp_ms;
-    for (uint16_t i = 0; i < captured_count; i++) {
-        char addr_str[BT_ADDR_LE_STR_LEN];
-        bt_addr_le_to_str(&captured[i].addr, addr_str, sizeof(addr_str));
-		printk("%04d ", captured[i].timestamp_ms - startms );
-        printk("%c%c:%c%c:%c%c  RSSI %3d dBm  | %02x %02x %02x %02x %02x %02x",
-               addr_str[0], addr_str[1], addr_str[3], addr_str[4],	addr_str[6], addr_str[7],
-               captured[i].rssi,
-               captured[i].data[0], captured[i].data[1],
-               captured[i].data[2], captured[i].data[3],
-               captured[i].data[4], captured[i].data[5]);
-		for(uint16_t j=6; j < captured[i].len; j++) {
-			printk(" %02x", captured[i].data[j]);
-		}
-		printk("\n");
-    }
-
-    /* Build and print summary */
-    summary_count = 0;
-    for (uint16_t i = 0; i < captured_count; i++) {
-        bt_addr_le_t *a = &captured[i].addr;
-        uint8_t found = 0;
-        for (uint8_t s = 0; s < summary_count; s++) {
-            if (bt_addr_le_eq(a, &summary_table[s].addr)) {
-                summary_table[s].rssi_sum += captured[i].rssi;
-                summary_table[s].count++;
-                found = 1;
-                break;
-            }
-        }
-        if (!found && summary_count < MAX_UNIQUE_MACS) {
-            bt_addr_le_copy(&summary_table[summary_count].addr, a);
-            summary_table[summary_count].rssi_sum = captured[i].rssi;
-            summary_table[summary_count].count = 1;
-            summary_count++;
-        }
-    }
-
-    printk("\n=== SUMMARY - UNIQUE TRANSMITTERS ===\n");
-    printk("MAC                Count   Avg RSSI\n");
-    printk("----------------------------------------\n");
-    for (uint8_t s = 0; s < summary_count; s++) {
-        char addr_str[BT_ADDR_LE_STR_LEN];
-        bt_addr_le_to_str(&summary_table[s].addr, addr_str, sizeof(addr_str));
-        int32_t avg = summary_table[s].rssi_sum / (int32_t)summary_table[s].count;
-        printk("%-17s  %3u     %4d dBm\n", addr_str, summary_table[s].count, avg);
-    }
-    printk("=== END OF CAPTURE (%u packets) ===\n\n", captured_count);
-	k_msleep(1);
-}
-
-/* This is the only thing that runs from the delayed work (in MPSL context) */
-static void capture_stop_and_dump(struct k_work *work)
-{
-    sniffing_active = false;
-    capture_ready_for_print = true;
-
-    /* Just schedule the real printing in a safe context */
-    k_work_submit(&capture_print_work);
-}
-
-/* Initialise the safe work once, e.g. in main() or bt_ready() */
-void sniffer_init(void)
-{
-    k_work_init(&capture_print_work, capture_print_worker);
-    k_work_init_delayable(&capture_work, capture_stop_and_dump);
+	if (reset_cause & RESET_DEBUG) {
+		printk("Reset by debugger.\n");
+	}  if (reset_cause & RESET_CLOCK) {
+		printk("Wakeup from System OFF by GRTC.\n");
+	}  if (reset_cause & RESET_LOW_POWER_WAKE) {
+		printk("Wakeup from System OFF by GPIO.\n");
+	} 
+	// else  {
+		// printk("raw RESET cause 0x%08X.\n", reset_cause);
+	// }
 }
 
 /* Model Operation Codes */
 #define BT_MESH_MODEL_OP_GEN_ONOFF_SET		BT_MESH_MODEL_OP_2(0x82, 0x02)
-
+#define BT_MESH_MODEL_OP_GEN_ONOFF_SET_ACK   BT_MESH_MODEL_OP_2(0x82, 0x02)
+#define BT_MESH_MODEL_OP_GEN_ONOFF_SET_UNACK  BT_MESH_MODEL_OP_2(0x82, 0x03)
 /*
  * Client Configuration Declaration
  */
@@ -283,7 +124,7 @@ static struct bt_mesh_health_srv health_srv = {
 
 BT_MESH_HEALTH_PUB_DEFINE(health_pub, 0);
 
-BT_MESH_MODEL_PUB_DEFINE(gen_onoff_pub_cli, NULL, 2 + 2);
+BT_MESH_MODEL_PUB_DEFINE(gen_onoff_pub_cli, NULL, 32);
 
 
 /*
@@ -305,24 +146,6 @@ static const struct bt_mesh_model_op gen_onoff_cli_op[] = {
 	BT_MESH_MODEL_OP_END,
 };
 
-struct led_onoff_state {
-	const struct gpio_dt_spec led_device;
-	uint8_t current;
-	uint8_t previous;
-};
-
-/*
- * Declare and Initialize Element Contexts
- * Change to select different GPIO output pins
- */
-
-static struct led_onoff_state led_onoff_states[] = {
-	{ .led_device = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios), },
-	{ .led_device = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios), },
-	{ .led_device = GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios), },
-	{ .led_device = GPIO_DT_SPEC_GET(DT_ALIAS(led3), gpios), },
-};
-
 /*
  *
  * Element Model Declarations
@@ -330,12 +153,13 @@ static struct led_onoff_state led_onoff_states[] = {
  * Element 0 Root Models
  */
 
+
 static const struct bt_mesh_model root_models[] = {
 	BT_MESH_MODEL_CFG_SRV,
 	BT_MESH_MODEL_CFG_CLI(&cfg_cli),
 	BT_MESH_MODEL_HEALTH_SRV(&health_srv, &health_pub),
 	BT_MESH_MODEL(BT_MESH_MODEL_ID_GEN_ONOFF_CLI, gen_onoff_cli_op,
-		      &gen_onoff_pub_cli, &led_onoff_states[0]),
+		      &gen_onoff_pub_cli, NULL),
 };
 
 
@@ -347,7 +171,53 @@ static const struct bt_mesh_model root_models[] = {
 const struct bt_mesh_model *mod_cli_sw[] = {
 		&root_models[3],
 };
+static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
 
+void sendOnOffMessage(uint8_t onoff, uint8_t len, uint8_t *data)
+{
+    gpio_pin_configure_dt(&led, GPIO_OUTPUT_ACTIVE);  // ON
+    k_msleep(100);
+    gpio_pin_toggle_dt(&led);  // OFF (active-low)   
+    
+    const struct bt_mesh_model *mod_cli = mod_cli_sw[0];
+    struct bt_mesh_model_pub *pub = mod_cli->pub;
+
+    if (pub->addr == BT_MESH_ADDR_UNASSIGNED) {
+        printk("No publish address\n");
+        return;
+    }
+	// pub->delayable = 0;  // immediate send
+	
+	pub->retransmit = BT_MESH_PUB_TRANSMIT(2, 120); // 2 retransmits, ms interval
+	// pub->count = 3;	  // no retransmits
+	// pub->send_rel = false; // no reliable transport
+
+    printk("Sending OnOff %s to 0x%04x (uptime %d ms)flags:%x queue: %x\n",
+           onoff ? "ON" : "OFF", pub->addr, (int)k_uptime_get(), (int)pub->timer.work.flags,(int)pub->timer.work.queue);
+
+    /* Build message directly into the model's publish buffer to avoid a copy. */
+    net_buf_simple_reset(pub->msg);
+    bt_mesh_model_msg_init(pub->msg, BT_MESH_MODEL_OP_GEN_ONOFF_SET_UNACK);
+    net_buf_simple_add_u8(pub->msg, onoff);
+
+    net_buf_simple_add_u8(pub->msg, trans_id++);
+    net_buf_simple_add_u8(pub->msg, 0);
+    net_buf_simple_add_u8(pub->msg, 0);
+
+    if (len && data) {
+        size_t tail = net_buf_simple_tailroom(pub->msg);
+        size_t add_len = (len > tail) ? tail : len;
+        if (add_len) {
+            net_buf_simple_add_mem(pub->msg, data, add_len);
+        }
+    }
+
+    // int err = 
+    bt_mesh_model_publish(mod_cli);
+
+	// printk("bt_mesh_model_publish returned: %d flags: %x queue: %x\n", err, (int)pub->timer.work.flags,(int)pub->timer.work.queue);
+
+}
 /*
  * Root and Secondary Element Declarations
  */
@@ -361,13 +231,8 @@ static const struct bt_mesh_comp comp = {
 	.elem = elements,
 	.elem_count = ARRAY_SIZE(elements),
 };
-
-static const struct gpio_dt_spec sw_device[4] = {
-	GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios),
-	GPIO_DT_SPEC_GET(DT_ALIAS(sw1), gpios),
-	GPIO_DT_SPEC_GET(DT_ALIAS(sw2), gpios),
-	GPIO_DT_SPEC_GET(DT_ALIAS(sw3), gpios),
-};
+#define BTN0_NODE DT_ALIAS(sw0)
+// static const struct gpio_dt_spec sw_device = GPIO_DT_SPEC_GET_OR(BT0_NODE, gpios,{0});
 
 struct switch_data {
 	uint8_t sw_num;
@@ -376,14 +241,7 @@ struct switch_data {
 };
 
 
-static struct switch_data sw;
 
-static struct gpio_callback button_cb;
-
-static uint8_t trans_id;
-static uint32_t time, last_time;
-static uint16_t primary_addr;
-static uint16_t primary_net_idx;
 
 
 
@@ -415,120 +273,11 @@ static void prov_reset(void)
 
 static uint8_t dev_uuid[16] = { 0xdd, 0xdd };
 
-#define BUTTON_DEBOUNCE_DELAY_MS 250
-
-/*
- * Map GPIO pins to button number
- * Change to select different GPIO input pins
- */
-
-static uint8_t pin_to_sw(uint32_t pin_pos)
-{
-	switch (pin_pos) {
-	case BIT(DT_GPIO_PIN(DT_ALIAS(sw0), gpios)): return 0;
-	case BIT(DT_GPIO_PIN(DT_ALIAS(sw1), gpios)): return 1;
-	case BIT(DT_GPIO_PIN(DT_ALIAS(sw2), gpios)): return 2;
-	case BIT(DT_GPIO_PIN(DT_ALIAS(sw3), gpios)): return 3;
-	}
-
-	printk("No match for GPIO pin 0x%08x\n", pin_pos);
-	return 0;
-}
-
-static void button_pressed(const struct device *dev, struct gpio_callback *cb,
-			   uint32_t pin_pos)
-{
-	/*
-	 * One button press within a 1 second interval sends an on message
-	 * More than one button press sends an off message
-	 */
-
-	time = k_uptime_get_32();
-
-	/* debounce the switch */
-	if (time < last_time + BUTTON_DEBOUNCE_DELAY_MS) {
-		last_time = time;
-		return;
-	}
-
-	/* The variable pin_pos is the pin position in the GPIO register,
-	 * not the pin number. It's assumed that only one bit is set.
-	 */
-
-	sw.sw_num = pin_to_sw(pin_pos);
-	k_work_submit(&sw.button_work);
-	last_time = time;
-}
-
-
-/*
- * Button Pressed Worker Task
- */
-
-static void button_pressed_worker(struct k_work *work)
-{
-	const struct bt_mesh_model *mod_cli;
-	struct bt_mesh_model_pub *pub_cli;
-	struct switch_data *button_sw = &sw; //= CONTAINER_OF(work, struct switch_data, button_work);
-	int err;
-	uint8_t sw_idx = button_sw->sw_num;
-	button_sw->onoff_state = 0;
-	if (sw_idx == 0 ) {
-		button_sw->onoff_state = 1;
-	}
-
-	mod_cli = mod_cli_sw[0];
-	pub_cli = mod_cli->pub;
-
-	/* If unprovisioned, just call the set function.
-	 * The intent is to have switch-like behavior
-	 * prior to provisioning. Once provisioned,
-	 * the button and its corresponding led are no longer
-	 * associated and act independently. So, if a button is to
-	 * control its associated led after provisioning, the button
-	 * must be configured to either publish to the led's unicast
-	 * address or a group to which the led is subscribed.
-	 */
-
-	if (primary_addr == BT_MESH_ADDR_UNASSIGNED) {
-		printk("unprovisioned\n");
-		return;
-	}
-
-	if (pub_cli->addr == BT_MESH_ADDR_UNASSIGNED) {
-		printk("No publish address for button \n");
-		return;
-	}
-	/* ========== START 1-SECOND SNIFFER CAPTURE ========== */
-    {
-        /* Schedule automatic stop + dump after 1000 ms */
-		k_spinlock_key_t key = k_spin_lock(&sniff_lock);
-		sniff_head = sniff_tail = 0;          // clear buffer
-		sniffing_active = true;
-		k_spin_unlock(&sniff_lock, key);
-        k_work_reschedule(&capture_work, K_MSEC(1000));
-    }
-
-    printk("Button %d → Publishing OnOff %s to 0x%04x (sniffer started)\n",
-           sw_idx, button_sw->onoff_state ? "ON" : "OFF", pub_cli->addr);
-
-    /* ========== PUBLISH THE MESSAGE ========== */
-	printk("publish to 0x%04x onoff 0x%04x \n",
-	       pub_cli->addr, button_sw->onoff_state);
-	bt_mesh_model_msg_init(pub_cli->msg,
-			       BT_MESH_MODEL_OP_GEN_ONOFF_SET);
-	net_buf_simple_add_u8(pub_cli->msg, button_sw->onoff_state);
-	net_buf_simple_add_u8(pub_cli->msg, trans_id++);
-	err = bt_mesh_model_publish(mod_cli);
-	if (err) {
-		printk("bt_mesh_model_publish err %d\n", err);
-	}
-}
 
 static const struct bt_mesh_prov prov = {
 	.uuid = dev_uuid,
 #if 1
-	.output_size = 4,
+	.output_size = 6,
 	.output_actions = (BT_MESH_DISPLAY_NUMBER | BT_MESH_DISPLAY_STRING),
 	.output_number = output_number,
 	.output_string = output_string,
@@ -537,6 +286,56 @@ static const struct bt_mesh_prov prov = {
 	.complete = prov_complete,
 	.reset = prov_reset,
 };
+struct k_work_delayable shutdown_work;
+/* work input is a dummy so that this can be scheduled to run after a timeout 
+* ie: k_work_schedule(&shutdown_work, K_MSEC(400));
+*/
+static void clean_shutdown_and_poweroff(struct k_work *work)
+{
+	printk("Preparing clean shutdown...uptime %d \n", (int)k_uptime_get());
+
+	/* 1. Stop all advertising / connections / mesh activity */
+	bt_mesh_suspend();                  // Very important for mesh!
+
+	/* 2. Disable Bluetooth completely */
+	bt_disable();
+
+	/* 3. Wait until Bluetooth is really disabled
+		*     (bt_disable is asynchronous) */
+	while (bt_is_ready()) {
+		k_sleep(K_MSEC(10));
+	}
+	// printk("Bluetooth fully disabled\n");
+
+	/* 4. Optional but recommended: reset mesh stack state that
+			is not persisted in settings (trans_id, etc.) */
+	trans_id = (uint8_t)sys_rand32_get() & 0xFF;
+
+	/* 5. Flush console so logs actually appear */
+	k_sleep(K_MSEC(100));
+
+	/* 6. Re-arm the button wakeup exactly like on cold boot */
+	gpio_pin_interrupt_configure_dt(&sw0, GPIO_INT_DISABLE);
+	gpio_pin_interrupt_configure_dt(&sw0, GPIO_INT_LEVEL_LOW);
+
+	// printk("Entering System OFF - next wake on button\n");
+	k_sleep(K_MSEC(100));   // final log flush
+
+	sys_poweroff();         // → current drops to ≈ 0.3–0.7 µA on 52840
+}
+
+
+static void delayed1_publish_handler(struct k_work *work)
+{
+    // This code runs in sysworkq context
+    sendOnOffMessage(1, 0, NULL);
+	k_work_init_delayable(&shutdown_work, clean_shutdown_and_poweroff);
+    k_work_schedule(&shutdown_work, K_MSEC(400));
+}
+
+static struct k_work_delayable delayed1_work;
+
+
 
 /*
  * Bluetooth Ready Callback
@@ -544,7 +343,8 @@ static const struct bt_mesh_prov prov = {
 
 static void bt_ready(int err)
 {
-	struct bt_le_oob oob;
+
+	// struct bt_le_oob oob;
 
 	if (err) {
 		printk("Bluetooth init failed (err %d)\n", err);
@@ -552,6 +352,7 @@ static void bt_ready(int err)
 	}
 
 	printk("Bluetooth initialized\n");
+	
 
 	err = bt_mesh_init(&prov, &comp);
 	if (err) {
@@ -559,63 +360,135 @@ static void bt_ready(int err)
 		return;
 	}
 
+	// bt_mesh_resume();
 	if (IS_ENABLED(CONFIG_SETTINGS)) {
 		settings_load();
 	}
+
+	// If the client model has no publication address set, the stack deliberately blocks the transmission and 
+	// prints "No publish address for button"
+	const struct bt_mesh_model *model = mod_cli_sw[0];  // Your Generic OnOff Client
+    struct bt_mesh_model_pub *pub = model->pub;
+
+    if (pub->addr == BT_MESH_ADDR_UNASSIGNED) {
+        printk("Restoring pub state after load/System OFF\n");
+        pub->addr = 0xc000;              // Your group address (change if needed)
+        pub->key = 1;                    // AppKey index (usually 0)
+        pub->ttl = BT_MESH_TTL_DEFAULT;  // Default TTL (0 = network default)
+                     // not Use reliable transport (segmented messages) forces immediate send
+        printk("Pub manually overridden: addr=0x%04x, key=%u\n", pub->addr, pub->key);
+    } else {
+        printk("Pub valid from settings: addr=0x%04x\n", pub->addr);
+    }	
+	// pub->period = 0;                 // Disable periodic publishing
+	// pub->fast_period = 0;
+	// pub->count = 0;
+	// pub->retransmit = 0;             // No retransmits (or BT_MESH_PUB_RETRANSMIT(1, 20) for retries)
+	// pub->send_rel = false; 
+
+
+	/* ←←← getting the MAC and RSSI ←←← */
+    // sniffer_init();
+	sendOnOffMessage(0, 0, NULL); 
+	// k_work_init_delayable(&delayed1_work, delayed1_publish_handler);
+    // k_work_schedule(&delayed1_work, K_MSEC(1000));
+	// return;
+
+	
 	sniffer_init();
 
-	/* Use identity address as device UUID */
-	if (bt_le_oob_get_local(BT_ID_DEFAULT, &oob)) {
-		printk("Identity Address unavailable\n");
-	} else {
-		memcpy(dev_uuid, oob.addr.a.val, 6);
-	}
 
-	bt_mesh_prov_enable(BT_MESH_PROV_GATT | BT_MESH_PROV_ADV);
-
-/* ←←← getting the MAC and RSSI ←←← */
-    bt_le_scan_cb_register(&mesh_sniffer_callbacks);
-    int scan_err = bt_le_scan_start(BT_LE_SCAN_PASSIVE, NULL);
-    if (scan_err) {
-        printk("Passive scan failed to start (err %d) – normal if Mesh scanning\n", scan_err);
-    } else {
-        printk("Mesh sniffer ACTIVE – capturing real relay MACs + RSSI!\n");
-    }
-    /* ←←← END INSERT ←←← */
-
-	printk("Mesh initialized\n");
 }
 
 int main(void)
 {
-	int err, i;
+    int err, rc;
+    // Ensure shutdown work is initialized before other modules may schedule it
+    k_work_init_delayable(&shutdown_work, clean_shutdown_and_poweroff);
+    uint32_t reset_cause = 0;
 
-	printk("Initializing...\n");
+    /* LED proof: Blinks on EVERY boot (proves CPU wakes) */
+    
+    if (device_is_ready(led.port)) {
+        gpio_pin_configure_dt(&led, GPIO_OUTPUT_ACTIVE);  // ON
+        k_msleep(100);
+        gpio_pin_toggle_dt(&led);  // OFF (active-low)
+        // k_msleep(100);
+    }
 
-	/* Initialize the button debouncer */
-	last_time = k_uptime_get_32();
+    printk("Starting Pager App\n");
 
-	/* Initialize button worker task*/
-	k_work_init(&sw.button_work, button_pressed_worker);
+    const struct device *const cons = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
+    if (!device_is_ready(cons)) {
+        printk("Console not ready!\n");
+        return 0;
+    }
 
-	gpio_init_callback(&button_cb, button_pressed,
-			   BIT(sw_device[0].pin) | BIT(sw_device[1].pin) |
-			   BIT(sw_device[2].pin) | BIT(sw_device[3].pin));
+    hwinfo_get_reset_cause(&reset_cause);
+    hwinfo_clear_reset_cause();
+    print_reset_cause(reset_cause);
 
-	for (i = 0; i < ARRAY_SIZE(sw_device); i++) {
-		if (!gpio_is_ready_dt(&sw_device[i])) {
-			printk("SW%d GPIO controller device is not ready\n", i);
-			return 0;
-		}
-		gpio_pin_configure_dt(&sw_device[i], GPIO_INPUT);
-		gpio_pin_interrupt_configure_dt(&sw_device[i], GPIO_INT_EDGE_TO_ACTIVE);
-		gpio_add_callback(sw_device[i].port, &button_cb);
-	}
+    // Force UART resume (logs appear post-wake)
+    pm_device_action_run(cons, PM_DEVICE_ACTION_RESUME);
+    k_msleep(50);  // Stabilize
 
-	/* Initialize the Bluetooth Subsystem */
-	err = bt_enable(bt_ready);
-	if (err) {
-		printk("Bluetooth init failed (err %d)\n", err);
-	}
-	return 0;
+    k_msleep(10*1000);  // Allow time for console to be ready);
+
+    gpio_pin_configure_dt(&led, GPIO_OUTPUT_ACTIVE);  // ON
+    k_msleep(200);
+    gpio_pin_toggle_dt(&led);  // OFF (active-low)
+
+    /* Configure sw0: Input + Pull-up (SW0 pulls low on press) */
+    rc = gpio_pin_configure_dt(&sw0, GPIO_INPUT | GPIO_PULL_UP);
+    if (rc < 0) {
+        printk("Could not configure sw0 GPIO (%d)\n", rc);
+        return 0;
+    }
+
+    /* Disable to clear any pending latches (from POR or prev wake) */
+    rc = gpio_pin_interrupt_configure_dt(&sw0, GPIO_INT_DISABLE);
+    if (rc < 0) {
+        printk("Disable sw0 int failed (%d)\n", rc);
+    }
+
+    g_woke_from_button = (reset_cause & RESET_LOW_POWER_WAKE) != 0;
+    printk("Wake from button? %s (cause=0x%08X)\n", g_woke_from_button ? "YES" : "NO", reset_cause);
+
+#if dosomethingdifferentonfirstboot
+    if (!g_woke_from_button) {
+        /* KEY FIX: Use GPIO_INT_LOW for System OFF wake (sets SENSE=Low, generates PORT/DETECT) */
+        rc = gpio_pin_interrupt_configure_dt(&sw0, GPIO_INT_LEVEL_LOW);
+        if (rc < 0) {
+            printk("Could not configure sw0 wakeup int (%d)\n", rc);
+            return 0;
+        }
+        printk("First boot complete - entering System OFF until button press\n");
+        k_msleep(2000);  // Flush logs
+        sys_poweroff();  // Now wakes on SW0 low (button press)!
+    }
+#endif
+    /* Post-wake: Clear latch (NRF_GPIO->LDETECT) via disable/re-enable */
+    rc = gpio_pin_interrupt_configure_dt(&sw0, GPIO_INT_DISABLE);
+    if (rc < 0) {
+        printk("Post-wake disable failed (%d)\n", rc);
+    }
+    /* Re-arm for next cycle (optional: use GPIO_INT_EDGE_FALLING here if you want runtime interrupts post-boot) */
+    rc = gpio_pin_interrupt_configure_dt(&sw0, GPIO_INT_LEVEL_LOW);
+    if (rc < 0) {
+        printk("Re-arm sw0 int failed (%d)\n", rc);
+    }
+
+    printk(">>> BUTTON WAKE CONFIRMED! Starting Bluetooth...\n");
+
+    trans_id = (uint8_t)sys_rand32_get() & 0xFF;
+    // printk("Using trans_id %d\n", trans_id);
+
+    err = bt_enable(bt_ready);
+    if (err) {
+        printk("bt_enable ERROR (%d)\n", err);
+        k_msleep(200);
+        sys_poweroff();
+    }
+
+    return 0;
 }

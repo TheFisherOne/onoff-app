@@ -1,0 +1,8 @@
+#!/bin/bash
+nrfutil pkg generate \
+  --hw-version 52 \
+  --sd-req 0x00 \
+  --application build_1/pager-app/zephyr/zephyr.signed.hex \
+  --application-version 1 \
+  app_dfu.zip
+echo MERGED FILE in:pp_dfu.zip

@@ -1,0 +1,14 @@
+# Copyright (c) 2021 Nordic Semiconductor ASA
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "Nordic SYSTEM_OFF demo"
+
+
+config GPIO_WAKEUP_ENABLE
+	bool "Use button to wake up device from system off"
+	default y
+	help
+	  Enable system off wakeup from pressing sw0 button.
+
+
+source "Kconfig.zephyr"
